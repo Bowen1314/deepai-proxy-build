@@ -1,0 +1,28 @@
+name: linux-build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build UI
+        working-directory: ui
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "1"
+        run: npm ci --no-audit --no-fund && npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build gateway (headless, no egui)
+        run: cargo build --release --locked --no-default-features --bin deeplane
+      - run: ls -la target/release/deeplane && ./target/release/deeplane --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deeplane-linux-x64
+          path: target/release/deeplane
