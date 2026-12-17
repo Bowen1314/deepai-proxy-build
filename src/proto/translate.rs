@@ -274,6 +274,82 @@ pub fn tool_choice_to_openai(choice: &Value) -> Value {
     }
 }
 
+/// The lane answers with provider-prefixed names (`deepseek/deepseek-v4.1-flash-1017`,
+/// `zai/glm-5.3-flash`). Clients get the part after the last `/`.
+pub fn public_model_name(upstream: &str) -> &str {
+    upstream.rsplit('/').next().unwrap_or(upstream)
+}
+
+/// Rewrites the `model` field of every `data:` line in an SSE byte stream to
+/// its [`public_model_name`]. Lines are buffered until complete, so a chunk
+/// boundary in the middle of a line is harmless; everything else passes
+/// through byte for byte.
+pub struct SseModelRewriter {
+    buf: Vec<u8>,
+}
+
+impl Default for SseModelRewriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SseModelRewriter {
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> bytes::Bytes {
+        self.buf.extend_from_slice(chunk);
+        let Some(last_nl) = self.buf.iter().rposition(|b| *b == b'\n') else {
+            return bytes::Bytes::new();
+        };
+        let complete: Vec<u8> = self.buf.drain(..=last_nl).collect();
+        let mut out = Vec::with_capacity(complete.len());
+        for line in complete.split_inclusive(|b| *b == b'\n') {
+            out.extend_from_slice(&rewrite_line(line));
+        }
+        bytes::Bytes::from(out)
+    }
+
+    pub fn finish(&mut self) -> bytes::Bytes {
+        let rest = std::mem::take(&mut self.buf);
+        if rest.is_empty() {
+            return bytes::Bytes::new();
+        }
+        bytes::Bytes::from(rewrite_line(&rest).into_owned())
+    }
+}
+
+fn rewrite_line(line: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+    let body_end = line
+        .iter()
+        .rposition(|b| *b != b'\n' && *b != b'\r')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let (content, ending) = line.split_at(body_end);
+    let Some(rest) = content.strip_prefix(b"data:") else {
+        return Cow::Borrowed(line);
+    };
+    let Ok(mut value) = serde_json::from_slice::<Value>(rest) else {
+        return Cow::Borrowed(line);
+    };
+    let Some(current) = value.get("model").and_then(Value::as_str) else {
+        return Cow::Borrowed(line);
+    };
+    let public = public_model_name(current);
+    if public == current {
+        return Cow::Borrowed(line);
+    }
+    let public = public.to_string();
+    value["model"] = Value::String(public);
+    let mut out = b"data: ".to_vec();
+    out.extend_from_slice(&serde_json::to_vec(&value).unwrap_or_default());
+    out.extend_from_slice(ending);
+    Cow::Owned(out)
+}
+
 /// OpenAI completion -> Anthropic message.
 pub fn response_to_anthropic(body: &Value, model: &str) -> Value {
     let choice = body
@@ -356,7 +432,7 @@ pub fn response_to_anthropic(body: &Value, model: &str) -> Value {
             .unwrap_or_else(|| format!("msg_{}", uuid::Uuid::new_v4().simple())),
         "type": "message",
         "role": "assistant",
-        "model": body.get("model").and_then(Value::as_str).unwrap_or(model),
+        "model": body.get("model").and_then(Value::as_str).map(public_model_name).unwrap_or(model),
         "content": blocks,
         "stop_reason": stop_reason,
         "stop_sequence": Value::Null,
@@ -867,5 +943,40 @@ mod tests {
 
         let last: Value = serde_json::from_str(&events.last().unwrap().1).unwrap();
         assert_eq!(last["type"], "message_stop");
+    }
+
+    #[test]
+    fn public_model_name_drops_the_provider_prefix() {
+        assert_eq!(public_model_name("deepseek/deepseek-v4.1-flash-1017"), "deepseek-v4.1-flash-1017");
+        assert_eq!(public_model_name("zai/glm-5.3-flash"), "glm-5.3-flash");
+        assert_eq!(public_model_name("glm-5.3-flash"), "glm-5.3-flash");
+    }
+
+    #[test]
+    fn sse_rewriter_fixes_model_across_chunk_boundaries() {
+        let stream = "data: {\"id\":\"x\",\"model\":\"deepseek/deepseek-v4.1-flash-1017\",\"choices\":[]}\r\n\r\n: keepalive\n\ndata: {\"model\":\"glm-5.3-flash\"}\n\ndata: [DONE]\n\n";
+        let bytes = stream.as_bytes();
+        for split in 0..bytes.len() {
+            let mut rw = SseModelRewriter::new();
+            let mut out = Vec::new();
+            out.extend_from_slice(&rw.push(&bytes[..split]));
+            out.extend_from_slice(&rw.push(&bytes[split..]));
+            out.extend_from_slice(&rw.finish());
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("\"model\":\"deepseek-v4.1-flash-1017\""), "{text}");
+            assert!(!text.contains("deepseek/"), "{text}");
+            assert!(text.contains("data: {\"model\":\"glm-5.3-flash\"}\n\n"), "{text}");
+            assert!(text.contains(": keepalive\n\n"));
+            assert!(text.ends_with("data: [DONE]\n\n"));
+            assert!(text.starts_with("data: {"));
+            assert!(text.contains("}\r\n\r\n"));
+        }
+    }
+
+    #[test]
+    fn anthropic_response_uses_bare_model_name() {
+        let body = json!({"model": "zai/glm-5.3-flash", "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]});
+        let out = response_to_anthropic(&body, "glm-5.3-flash");
+        assert_eq!(out["model"], "glm-5.3-flash");
     }
 }

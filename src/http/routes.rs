@@ -21,7 +21,7 @@ use crate::message::Message;
 use crate::proto::anthropic::MessagesRequest;
 use crate::proto::openai::{self, ChatRequest};
 use crate::proto::sse::{Completion, SseParser};
-use crate::proto::translate::{self, AnthropicStream};
+use crate::proto::translate::{self, AnthropicStream, SseModelRewriter};
 use crate::store::{now_secs, ConversationSummary, RequestRecord};
 use crate::tokens;
 
@@ -454,6 +454,7 @@ async fn chat_impl(
                 let state = state.clone();
                 let guard = plan.clone();
                 let content = response.bytes_stream();
+                let mut rewriter = SseModelRewriter::new();
                 let body = Body::from_stream(async_stream::stream! {
                     let mut parser = SseParser::new();
                     let mut completion = Completion::default();
@@ -467,13 +468,20 @@ async fn chat_impl(
                                         finished = true;
                                     }
                                 }
-                                yield Ok::<Bytes, std::io::Error>(bytes);
+                                let out = rewriter.push(&bytes);
+                                if !out.is_empty() {
+                                    yield Ok::<Bytes, std::io::Error>(out);
+                                }
                             }
                             Err(err) => {
                                 yield Err(std::io::Error::other(err.to_string()));
                                 break;
                             }
                         }
+                    }
+                    let rest = rewriter.finish();
+                    if !rest.is_empty() {
+                        yield Ok::<Bytes, std::io::Error>(rest);
                     }
                     for payload in parser.flush() {
                         if !completion.observe(&payload) {
@@ -504,7 +512,7 @@ async fn chat_impl(
                             .into_response()
                     }
                 };
-                let completion = match serde_json::from_slice::<Value>(&raw) {
+                let mut completion = match serde_json::from_slice::<Value>(&raw) {
                     Ok(value) if value.get("choices").is_some() => value,
                     _ => {
                         let mut parser = SseParser::new();
@@ -518,6 +526,16 @@ async fn chat_impl(
                         collected.into_completion()
                     }
                 };
+                // The lane names models with a provider prefix
+                // (deepseek/deepseek-v4.1-flash-1017); clients get the bare name.
+                if let Some(obj) = completion.as_object_mut() {
+                    let public = obj
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(|m| translate::public_model_name(m).to_string())
+                        .unwrap_or_else(|| model.clone());
+                    obj.insert("model".into(), Value::String(public));
+                }
                 let usage = completion.get("usage").cloned();
                 let finish_reason = completion
                     .get("choices")
