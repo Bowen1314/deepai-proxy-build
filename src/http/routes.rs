@@ -270,6 +270,13 @@ fn client_of(headers: &HeaderMap) -> Option<String> {
         .map(|v| truncate(v, 120))
 }
 
+/// `deepseek-v4.1-flash-1017` -> `deepseek-v4.1-flash`; `None` when there is
+/// no trailing all-digit segment to drop.
+fn undated(model: &str) -> Option<&str> {
+    let (base, tail) = model.rsplit_once('-')?;
+    (!base.is_empty() && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())).then_some(base)
+}
+
 async fn pick_model(
     state: &AppState,
     catalog: &Catalog,
@@ -279,6 +286,13 @@ async fn pick_model(
     let requested = requested.unwrap_or_default().trim();
     if !requested.is_empty() && catalog.served(requested, &state.cfg, &prefs) {
         return (requested.to_string(), None);
+    }
+    // The lane reports dated names (deepseek-v4.1-flash-1017) for catalog ids
+    // without the date; accept those back so a client can use what it was told.
+    if let Some(base) = undated(requested) {
+        if catalog.served(base, &state.cfg, &prefs) {
+            return (base.to_string(), None);
+        }
     }
     let fallback = catalog
         .first_served(&state.cfg, &prefs)
@@ -927,5 +941,13 @@ mod tests {
         assert!(a.starts_with("s:"));
         let other = conversation_key(&headers, "m", &[Message::new("user", "different")]).unwrap();
         assert_ne!(a, other);
+    }
+
+    #[test]
+    fn a_dated_model_name_resolves_to_its_catalog_id() {
+        assert_eq!(undated("deepseek-v4.1-flash-1017"), Some("deepseek-v4.1-flash"));
+        assert_eq!(undated("glm-5.3-flash"), None);
+        assert_eq!(undated("qwen-4-35b-a3b"), None);
+        assert_eq!(undated("claude-haiku-5-5"), Some("claude-haiku-5"));
     }
 }
